@@ -1,3 +1,5 @@
+from datetime import datetime
+import fnmatch
 import os
 import re
 import sys
@@ -635,138 +637,698 @@ def _play_otp_alert_chime():
         pass
 
 
-def run_otp_mode(config):
+def discover_otp_pending_file(config=None, base_dir=None):
     """
-    Interactive continuous loop for OTP Generation.
-    Prompts user for complaint numbers (single or comma/space-separated),
-    sanitizes/validates numeric IDs, displays a configurable countdown, verifies
-    ERP foreground focus, and sequentially invokes engine.generate_otp().
-    Halts immediately on any stuck screen/popup/abort and prints a copy-pasteable
-    list of remaining complaint numbers.
-    Continues looping until user enters empty string or 'q'.
+    Locates the pending complaints file for Auto OTP Mode [4][1].
+    If `otp_batch.input_path` is explicitly configured, resolves and returns it if it exists.
+    Otherwise scans `base_dir` (default: app root) for files matching `otp_batch.file_patterns`
+    (ignoring Excel temp/lock files starting with '~$') and selects the newest by mtime.
+    Returns (file_path: Optional[str], candidate_count: int).
     """
-    engine.reset_abort()
-    print("\n" + "=" * 55)
-    print("         INTERACTIVE OTP GENERATION MODE")
-    print("=" * 55)
-    print("Instructions:")
-    print("  1. Ensure your Oracle Forms ERP window is visible and maximized.")
-    print("  2. Enter or paste Complaint Number(s) (comma/space-separated) to generate OTPs.")
-    print("  3. Press [ESC] at any time during execution to emergency abort.")
-    print("  4. Press [ENTER] without input (or type 'q') to return to Main Menu.")
-    print("=" * 55)
+    otp_cfg = config_manager.get_otp_batch_settings(config)
+    search_dir = os.path.abspath(base_dir) if base_dir else config_manager.get_base_dir()
+    explicit_path = otp_cfg.get("input_path", "")
+
+    if explicit_path:
+        if base_dir and not os.path.isabs(explicit_path):
+            resolved = os.path.abspath(os.path.join(search_dir, explicit_path))
+        else:
+            resolved = os.path.abspath(config_manager.resolve_path(explicit_path))
+        if os.path.isfile(resolved):
+            return resolved, 1
+        return None, 0
+
+    if not os.path.isdir(search_dir):
+        return None, 0
+
+    patterns = [p.lower() for p in otp_cfg.get("file_patterns", []) if p]
+    candidates = []
+    try:
+        for entry in os.listdir(search_dir):
+            if entry.startswith("~$") or entry.startswith("."):
+                continue
+            full_path = os.path.join(search_dir, entry)
+            if not os.path.isfile(full_path):
+                continue
+            low = entry.lower()
+            if any(fnmatch.fnmatch(low, pat) for pat in patterns):
+                candidates.append(full_path)
+    except OSError as e:
+        logger.debug("Could not scan directory '%s' for pending OTP files: %s", search_dir, e)
+        return None, 0
+
+    if not candidates:
+        return None, 0
+
+    candidates.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p).lower()), reverse=True)
+    return candidates[0], len(candidates)
+
+
+def validate_otp_pending_dataframe(
+    df,
+    complaint_col="Complaint No",
+    status_col="Comp Working Status",
+    target_status="COMPLETED",
+    source_label="complaint_pending.csv",
+):
+    """
+    Validates and filters an OTP pending DataFrame (CSV or Excel):
+      1. Resolves complaint and status columns case-insensitively (with COMPLAINT_NO fallback).
+      2. Strips whitespace and float '.0' suffixes; rejects blank rows, formula errors,
+         and non-numeric complaint IDs with 1-based row warnings.
+      3. Filters rows where `status_col` matches `target_status` (trimmed, case-insensitive)
+         BEFORE deduplicating IDs.
+      4. Deduplicates matching complaint IDs while preserving first-seen order.
+    Returns (complaints: Optional[List[str]], summary: Dict[str, Any]).
+    """
+    target_norm = str(target_status or "COMPLETED").strip()
+    summary = {
+        "source_label": source_label,
+        "total_rows": 0,
+        "matched_records": 0,
+        "empty_rows": 0,
+        "invalid_rows": 0,
+        "non_matching_status_rows": 0,
+        "duplicate_rows": 0,
+        "missing_complaint_col": False,
+        "missing_status_col": False,
+        "invalid_details": [],
+        "duplicate_details": [],
+        "target_status": target_norm,
+    }
+
+    if df is None or len(df.columns) == 0:
+        summary["missing_complaint_col"] = True
+        summary["missing_status_col"] = True
+        logger.error(f"\n[!] Error: '{source_label}' contains no columns or is empty.")
+        return None, summary
+
+    resolved_c_col = _resolve_column_name(df.columns, complaint_col)
+    if resolved_c_col is None and str(complaint_col).strip().upper() != "COMPLAINT_NO":
+        resolved_c_col = _resolve_column_name(df.columns, "COMPLAINT_NO")
+
+    resolved_s_col = _resolve_column_name(df.columns, status_col)
+
+    if resolved_c_col is None:
+        summary["missing_complaint_col"] = True
+        logger.error(f"\n[!] Error: Required column '{complaint_col}' not found in '{source_label}'.")
+    if resolved_s_col is None:
+        summary["missing_status_col"] = True
+        logger.error(f"\n[!] Error: Required column '{status_col}' not found in '{source_label}'.")
+    if summary["missing_complaint_col"] or summary["missing_status_col"]:
+        logger.error(f"    Available columns: {list(df.columns)}")
+        return None, summary
+
+    summary["total_rows"] = len(df)
+    complaints = []
+    seen_complaints = {}
+    null_tokens = {"nan", "none", "null", "n/a", "na", ""}
+
+    for row_idx, (_, row) in enumerate(df.iterrows()):
+        excel_row = row_idx + 2
+        raw_c = row[resolved_c_col]
+
+        if pd.isna(raw_c):
+            summary["empty_rows"] += 1
+            logger.debug("OTP pending row %d: Skipped empty/NaN complaint cell.", excel_row)
+            continue
+
+        c_str = str(raw_c).strip()
+        if not c_str or c_str.lower() in null_tokens:
+            summary["empty_rows"] += 1
+            logger.debug("OTP pending row %d: Skipped blank/null complaint value '%s'.", excel_row, c_str)
+            continue
+
+        if re.fullmatch(r"\d+\.0+", c_str):
+            c_str = c_str.split(".", 1)[0]
+
+        if not c_str.isdigit():
+            summary["invalid_rows"] += 1
+            summary["invalid_details"].append((excel_row, c_str))
+            logger.warning(
+                f"  [!] Row {excel_row}: Skipping invalid Complaint No '{c_str}' (must contain numeric digits only)."
+            )
+            continue
+
+        raw_s = row[resolved_s_col]
+        s_str = "" if pd.isna(raw_s) else str(raw_s).strip()
+        if s_str.lower() != target_norm.lower():
+            summary["non_matching_status_rows"] += 1
+            logger.debug(
+                "OTP pending row %d: Skipped Complaint #%s (status='%s' != '%s').",
+                excel_row,
+                c_str,
+                s_str,
+                target_norm,
+            )
+            continue
+
+        if c_str in seen_complaints:
+            first_row = seen_complaints[c_str]
+            summary["duplicate_rows"] += 1
+            summary["duplicate_details"].append((excel_row, c_str, first_row))
+            logger.warning(
+                f"  [!] Row {excel_row}: Skipping duplicate Complaint No '{c_str}' (already queued from Row {first_row})."
+            )
+            continue
+
+        seen_complaints[c_str] = excel_row
+        complaints.append(c_str)
+
+    summary["matched_records"] = len(complaints)
+    return complaints, summary
+
+
+def load_and_validate_otp_pending_file(
+    file_path,
+    complaint_col="Complaint No",
+    status_col="Comp Working Status",
+    target_status="COMPLETED",
+):
+    """
+    Reads an OTP pending file (.csv with UTF-8 BOM/fallback encodings or .xlsx/.xls)
+    and runs `validate_otp_pending_dataframe`.
+    Returns (complaints: Optional[List[str]], summary: Dict[str, Any]).
+    """
+    source_label = os.path.basename(file_path)
+    ext = os.path.splitext(file_path)[1].lower()
+    df = None
 
     try:
-        while True:
+        if ext == ".csv":
+            last_decode_err = None
+            for enc in ("utf-8-sig", "cp1252", "latin1"):
+                try:
+                    df = pd.read_csv(file_path, dtype=str, encoding=enc)
+                    break
+                except UnicodeDecodeError as dec_err:
+                    last_decode_err = dec_err
+            if df is None and last_decode_err is not None:
+                raise last_decode_err
+        else:
+            df = pd.read_excel(file_path, dtype=str)
+    except Exception as e:
+        logger.error(f"\n[!] Failed to read OTP pending file '{file_path}': {e}", exc_info=True)
+        return None, {"source_label": source_label, "read_error": str(e)}
+
+    return validate_otp_pending_dataframe(
+        df,
+        complaint_col=complaint_col,
+        status_col=status_col,
+        target_status=target_status,
+        source_label=source_label,
+    )
+
+
+def _run_otp_countdown_and_focus_check(config, queued_count):
+    """
+    Runs the configurable interruptible countdown and captures/validates ERP foreground focus.
+    Returns (expected_fg: Optional[dict], aborted: bool, focus_error: str).
+    """
+    timings = config_manager.get_timings_settings(config)
+    countdown_sec = timings.get("otp_start_countdown_seconds", 3.0)
+    countdown_steps = max(0, int(round(countdown_sec)))
+
+    logger.info(
+        f"\n[*] Starting OTP Generation for {queued_count} complaint(s) "
+        f"in {countdown_steps} seconds! Switch to Oracle Forms window..."
+    )
+    for i in range(countdown_steps, 0, -1):
+        if engine.check_abort():
+            logger.warning("\n[!] Aborted during countdown.")
+            return None, True, ""
+        print(f"  Countdown: {i}...")
+        if engine.sleep_interruptible(1.0):
+            logger.warning("\n[!] Aborted during countdown.")
+            return None, True, ""
+
+    expected_fg = engine.capture_foreground_window_context()
+    if expected_fg is not None and expected_fg.get("is_console"):
+        active_title = expected_fg.get("title") or expected_fg.get("process_name") or "CLI Console"
+        return (
+            expected_fg,
+            False,
+            f"Active foreground window is still the CLI console ('{active_title}'). "
+            "Please switch focus to the Oracle Forms window during the countdown.",
+        )
+
+    return expected_fg, False, ""
+
+
+def _print_otp_batch_summary(
+    status_label,
+    total_queued,
+    completed_count,
+    remaining_ids,
+    halted_reason=None,
+    skipped_session_count=0,
+    marked_handled_count=0,
+    include_recovery_counts=False,
+):
+    """Prints a standardized summary table after an Auto or Manual OTP batch run."""
+    print("\n" + "=" * 55)
+    print(f"        OTP BATCH EXECUTION SUMMARY ({status_label})")
+    print("=" * 55)
+    print(f" Total Queued      : {total_queued}")
+    print(f" Completed         : {completed_count}")
+    if include_recovery_counts:
+        print(f" Skipped (Run)     : {skipped_session_count}")
+        print(f" Marked Handled    : {marked_handled_count}")
+    print(f" Remaining         : {len(remaining_ids)}")
+    if halted_reason:
+        print(f" Halt Reason       : {halted_reason}")
+    if remaining_ids:
+        print(" Remaining IDs (copy & re-paste if needed):")
+        print(f"   {' '.join(remaining_ids)}")
+    print("=" * 55)
+
+
+def _run_otp_auto_mode(config):
+    """
+    Auto Pending File OTP Mode [4][1]:
+      - Auto-detects the newest Complaint_pending*.csv / complaint_pending.xlsx in root.
+      - Validates numeric IDs, filters rows matching target status ('COMPLETED'), and
+        skips IDs already recorded in SQLite otp_history.
+      - Displays Pre-Flight Summary and prompts [ENTER] to start.
+      - Persists every generated OTP immediately in otp_history and supports inline
+        recovery on halt: [R] Retry, [S] Skip for this run, [M] Mark handled in DB, [Q] Stop.
+    """
+    otp_cfg = config_manager.get_otp_batch_settings(config)
+    file_path, candidate_count = discover_otp_pending_file(config)
+
+    if not file_path:
+        base_dir = config_manager.get_base_dir()
+        expected_desc = otp_cfg["input_path"] or ", ".join(otp_cfg["file_patterns"])
+        logger.warning(f"\n[!] No pending complaints file found in:\n    {base_dir}")
+        print(f"    Expected filename(s): {expected_desc}")
+        print("    Export the report from Oracle ERP into the folder above and try again.")
+        return
+
+    if not check_excel_lock(file_path):
+        logger.info("\n[!] Auto OTP mode cancelled.")
+        return
+
+    complaints, summary = load_and_validate_otp_pending_file(
+        file_path,
+        complaint_col=otp_cfg["complaint_column"],
+        status_col=otp_cfg["status_column"],
+        target_status=otp_cfg["target_status"],
+    )
+    if complaints is None:
+        return
+
+    source_label = summary["source_label"]
+    try:
+        mtime_str = datetime.fromtimestamp(os.path.getmtime(file_path)).strftime("%Y-%m-%d %H:%M:%S")
+    except OSError:
+        mtime_str = "Unknown"
+
+    processed_set = state_manager.get_otp_processed_complaints(config)
+    already_done = [cid for cid in complaints if cid in processed_set]
+    pending_ids = [cid for cid in complaints if cid not in processed_set]
+
+    print("\n" + "=" * 58)
+    print("      OTP PENDING FILE PRE-FLIGHT VALIDATION SUMMARY")
+    print("=" * 58)
+    print(f" Source File              : {source_label}")
+    print(f" Last Modified            : {mtime_str}")
+    if candidate_count > 1:
+        print(f" Other Matching Files     : {candidate_count - 1} older file(s) ignored")
+    print(f" Target Status Filter     : {summary['target_status']}")
+    print(f" Total Rows Scanned       : {summary['total_rows']}")
+    print(f" Skipped (Empty/Blank)    : {summary['empty_rows']}")
+    print(f" Skipped (Invalid ID)     : {summary['invalid_rows']}")
+    print(f" Skipped (Non-Target)     : {summary['non_matching_status_rows']}")
+    print(f" Skipped (Duplicates)     : {summary['duplicate_rows']}")
+    print(f" Matching Complaints      : {summary['matched_records']}")
+    print(f" Already in OTP History   : {len(already_done)}")
+    print(f" Pending to Generate Now  : {len(pending_ids)}")
+    print("=" * 58)
+
+    logger.info(
+        "OTP pending file validation (%s): total=%d, matched=%d, already_processed=%d, pending=%d.",
+        source_label,
+        summary["total_rows"],
+        summary["matched_records"],
+        len(already_done),
+        len(pending_ids),
+    )
+
+    if not pending_ids:
+        if summary["matched_records"] == 0:
+            logger.warning(
+                f"\n[!] No rows with {otp_cfg['status_column']} == '{otp_cfg['target_status']}' found in '{source_label}'."
+            )
+        else:
+            logger.info("\n[✓] All matching complaints from this file have already been processed in OTP History.")
+            print("    Use [3] Reset OTP History for a fresh cycle, or [2] Manual Paste Mode to force-regenerate.")
+        return
+
+    confirm = input(
+        f"\n[->] Press [ENTER] to start Auto OTP generation for {len(pending_ids)} complaint(s) (or [Q] to cancel): "
+    ).strip().lower()
+    if confirm in ["q", "quit", "exit", "n", "no"]:
+        logger.info("  [!] Auto OTP mode cancelled.")
+        return
+
+    timings = config_manager.get_timings_settings(config)
+    between_sec = timings.get("otp_between_complaints_seconds", 1.5)
+
+    completed_ids = []
+    skipped_session_ids = []
+    marked_handled_ids = []
+    remaining_ids = []
+    halted_reason = None
+    expected_fg = None
+    need_focus = True
+    idx = 0
+
+    while idx < len(pending_ids):
+        if need_focus:
             engine.reset_abort()
-            raw_input = input("\n[->] Enter Complaint Number(s) (or press [ENTER] to return): ").strip()
-            if not raw_input or raw_input.lower() in ["q", "quit", "exit"]:
-                print("Returning to main menu...")
+            expected_fg, countdown_aborted, focus_err = _run_otp_countdown_and_focus_check(
+                config, len(pending_ids) - idx
+            )
+            if countdown_aborted:
+                halted_reason = "OTP generation aborted during countdown."
+                remaining_ids = pending_ids[idx:]
+                break
+            if focus_err:
+                _play_otp_alert_chime()
+                logger.warning(f"\n[!] Halted before OTP execution: {focus_err}")
+                focus_choice = input(
+                    "    Switch focus to Oracle Forms and enter [R] to Retry countdown, or [Q] to Stop: "
+                ).strip().lower()
+                if focus_choice in ["", "r", "retry"]:
+                    continue
+                halted_reason = focus_err
+                remaining_ids = pending_ids[idx:]
+                break
+            need_focus = False
+
+        if engine.check_abort():
+            logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
+            _play_otp_alert_chime()
+            halted_reason = "OTP generation aborted by user (Esc pressed)."
+            choice_handled = False
+            while True:
+                num = pending_ids[idx]
+                ans = input(
+                    f"\n[?] Aborted before #{num} [{idx + 1}/{len(pending_ids)}]: "
+                    "[R] Retry, [S] Skip once, [M] Mark handled in DB, [Q] Stop: "
+                ).strip().lower()
+                if ans in ["r", "retry"]:
+                    need_focus = True
+                    choice_handled = True
+                    break
+                elif ans in ["s", "skip"]:
+                    skipped_session_ids.append(num)
+                    idx += 1
+                    need_focus = True
+                    choice_handled = True
+                    break
+                elif ans in ["m", "mark"]:
+                    try:
+                        state_manager.mark_otp_skipped(
+                            config, num, source="AUTO", source_file=source_label
+                        )
+                    except Exception as db_err:
+                        logger.warning(f"  [!] Could not persist SKIPPED state for #{num}: {db_err}")
+                    marked_handled_ids.append(num)
+                    idx += 1
+                    need_focus = True
+                    choice_handled = True
+                    break
+                elif ans in ["q", "quit", "exit"]:
+                    remaining_ids = pending_ids[idx:]
+                    break
+                print("    Please enter 'R', 'S', 'M', or 'Q'.")
+            if choice_handled:
+                halted_reason = None
+                continue
+            break
+
+        num = pending_ids[idx]
+        logger.info(f"\n[->] [{idx + 1}/{len(pending_ids)}] Generating OTP for Complaint #{num}...")
+        try:
+            success, msg = engine.generate_otp(num, config, expected_fg=expected_fg)
+        except TypeError:
+            success, msg = engine.generate_otp(num, config)
+
+        if success:
+            completed_ids.append(num)
+            try:
+                state_manager.mark_otp_generated(
+                    config, num, source="AUTO", source_file=source_label
+                )
+            except Exception as db_err:
+                logger.warning(f"  [!] Warning: Failed to record OTP history for #{num}: {db_err}")
+            logger.info(f"[+] Success: {msg}")
+            idx += 1
+
+            if idx < len(pending_ids) and between_sec > 0.0:
+                if engine.sleep_interruptible(between_sec):
+                    logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
+                    _play_otp_alert_chime()
+                    next_num = pending_ids[idx]
+                    stop_choice = input(
+                        f"\n[?] Aborted before #{next_num} [{idx + 1}/{len(pending_ids)}]. "
+                        "[R] Resume/Retry, or [Q] Stop & return: "
+                    ).strip().lower()
+                    if stop_choice in ["r", "retry"]:
+                        need_focus = True
+                        continue
+                    halted_reason = "OTP generation aborted by user (Esc pressed)."
+                    remaining_ids = pending_ids[idx:]
+                    break
+        else:
+            _play_otp_alert_chime()
+            logger.warning(f"[!] Halted on Complaint #{num}: {msg}")
+            action_taken = None
+            while True:
+                ans = input(
+                    f"\n[?] Recovery for Complaint #{num} [{idx + 1}/{len(pending_ids)}]:\n"
+                    "    [R] Retry current ID  |  [S] Skip once & continue  |  "
+                    "[M] Mark handled in DB & continue  |  [Q] Stop: "
+                ).strip().lower()
+                if ans in ["r", "retry"]:
+                    need_focus = True
+                    action_taken = "retry"
+                    break
+                elif ans in ["s", "skip"]:
+                    skipped_session_ids.append(num)
+                    idx += 1
+                    need_focus = True
+                    action_taken = "skip"
+                    break
+                elif ans in ["m", "mark"]:
+                    try:
+                        state_manager.mark_otp_skipped(
+                            config, num, source="AUTO", source_file=source_label
+                        )
+                    except Exception as db_err:
+                        logger.warning(f"  [!] Could not persist SKIPPED state for #{num}: {db_err}")
+                    marked_handled_ids.append(num)
+                    idx += 1
+                    need_focus = True
+                    action_taken = "mark"
+                    break
+                elif ans in ["q", "quit", "exit"]:
+                    action_taken = "quit"
+                    break
+                print("    Please enter 'R', 'S', 'M', or 'Q'.")
+
+            if action_taken == "quit":
+                halted_reason = msg
+                remaining_ids = pending_ids[idx:]
                 break
 
-            complaint_list, invalid_tokens, duplicate_tokens = sanitize_otp_complaint_inputs(raw_input)
-            if invalid_tokens:
-                logger.warning(
-                    f"  [!] Skipped {len(invalid_tokens)} non-numeric token(s): {', '.join(invalid_tokens)}"
-                )
-            if duplicate_tokens:
-                logger.info(
-                    f"  [!] Notice: Removed {len(duplicate_tokens)} duplicate complaint ID(s) "
-                    f"({len(complaint_list)} unique record(s) queued)."
-                )
-            if not complaint_list:
-                logger.warning("  [!] No valid numeric complaint numbers provided. Please try again.")
-                continue
+    status_label = "HALTED" if halted_reason else "COMPLETED"
+    _print_otp_batch_summary(
+        status_label=status_label,
+        total_queued=len(pending_ids),
+        completed_count=len(completed_ids),
+        remaining_ids=remaining_ids,
+        halted_reason=halted_reason,
+        skipped_session_count=len(skipped_session_ids),
+        marked_handled_count=len(marked_handled_ids),
+        include_recovery_counts=True,
+    )
 
-            timings = config_manager.get_timings_settings(config)
-            countdown_sec = timings.get("otp_start_countdown_seconds", 3.0)
-            between_sec = timings.get("otp_between_complaints_seconds", 1.5)
-            countdown_steps = max(0, int(round(countdown_sec)))
 
-            logger.info(
-                f"\n[*] Starting OTP Generation for {len(complaint_list)} complaint(s) "
-                f"in {countdown_steps} seconds! Switch to Oracle Forms window..."
+def _run_otp_manual_mode(config):
+    """
+    Manual Paste OTP Mode [4][2]:
+      Prompts for comma/space-separated complaint numbers, never skips pasted IDs
+      (allowing forced regeneration), records successful OTPs into otp_history so
+      Auto Mode won't duplicate them later, and halts immediately on any failure
+      with a copy-pasteable list of remaining complaint IDs.
+    """
+    engine.reset_abort()
+    print("\n" + "-" * 55)
+    print("       MANUAL PASTE OTP MODE (AD-HOC / FORCE-REGEN)")
+    print("-" * 55)
+    print("  - Paste one or more Complaint Numbers (comma/space-separated).")
+    print("  - Pasted IDs are NEVER auto-skipped; successes are saved to OTP History.")
+    print("  - Press [ESC] to abort during execution, or [ENTER]/'q' to go back.")
+    print("-" * 55)
+
+    while True:
+        engine.reset_abort()
+        raw_input = input("\n[->] Enter Complaint Number(s) (or press [ENTER] to return): ").strip()
+        if not raw_input or raw_input.lower() in ["q", "quit", "exit"]:
+            print("Returning to OTP menu...")
+            break
+
+        complaint_list, invalid_tokens, duplicate_tokens = sanitize_otp_complaint_inputs(raw_input)
+        if invalid_tokens:
+            logger.warning(
+                f"  [!] Skipped {len(invalid_tokens)} non-numeric token(s): {', '.join(invalid_tokens)}"
             )
-            countdown_aborted = False
-            for i in range(countdown_steps, 0, -1):
-                if engine.check_abort():
-                    logger.warning("\n[!] Aborted during countdown.")
-                    countdown_aborted = True
-                    break
-                print(f"  Countdown: {i}...")
-                if engine.sleep_interruptible(1.0):
-                    logger.warning("\n[!] Aborted during countdown.")
-                    countdown_aborted = True
-                    break
+        if duplicate_tokens:
+            logger.info(
+                f"  [!] Notice: Removed {len(duplicate_tokens)} duplicate complaint ID(s) "
+                f"({len(complaint_list)} unique record(s) queued)."
+            )
+        if not complaint_list:
+            logger.warning("  [!] No valid numeric complaint numbers provided. Please try again.")
+            continue
 
-            if countdown_aborted:
-                continue
+        expected_fg, countdown_aborted, focus_err = _run_otp_countdown_and_focus_check(
+            config, len(complaint_list)
+        )
+        if countdown_aborted:
+            continue
 
-            expected_fg = engine.capture_foreground_window_context()
-            if expected_fg is not None and expected_fg.get("is_console"):
-                _play_otp_alert_chime()
-                active_title = expected_fg.get("title") or expected_fg.get("process_name") or "CLI Console"
-                logger.warning(
-                    f"\n[!] Halted before OTP execution: Active foreground window is still the CLI console "
-                    f"('{active_title}'). Please switch focus to the Oracle Forms window during the countdown."
-                )
-                print("\n" + "=" * 55)
-                print("        OTP BATCH EXECUTION SUMMARY (HALTED)")
-                print("=" * 55)
-                print(f" Total Queued      : {len(complaint_list)}")
-                print(f" Completed         : 0")
-                print(f" Remaining         : {len(complaint_list)}")
-                print(f" Remaining IDs (copy & re-paste after focusing ERP):")
-                print(f"   {' '.join(complaint_list)}")
-                print("=" * 55)
-                continue
+        if focus_err:
+            _play_otp_alert_chime()
+            logger.warning(f"\n[!] Halted before OTP execution: {focus_err}")
+            _print_otp_batch_summary(
+                status_label="HALTED",
+                total_queued=len(complaint_list),
+                completed_count=0,
+                remaining_ids=complaint_list,
+            )
+            continue
 
-            completed_ids = []
-            remaining_ids = []
-            halted_reason = None
+        timings = config_manager.get_timings_settings(config)
+        between_sec = timings.get("otp_between_complaints_seconds", 1.5)
 
-            for idx, num in enumerate(complaint_list, 1):
-                if engine.check_abort():
-                    logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
-                    halted_reason = "OTP generation aborted by user (Esc pressed)."
-                    remaining_ids = complaint_list[idx - 1 :]
-                    break
+        completed_ids = []
+        remaining_ids = []
+        halted_reason = None
 
-                logger.info(f"\n[->] [{idx}/{len(complaint_list)}] Generating OTP for Complaint #{num}...")
+        for idx, num in enumerate(complaint_list, 1):
+            if engine.check_abort():
+                logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
+                halted_reason = "OTP generation aborted by user (Esc pressed)."
+                remaining_ids = complaint_list[idx - 1 :]
+                break
+
+            logger.info(f"\n[->] [{idx}/{len(complaint_list)}] Generating OTP for Complaint #{num}...")
+            try:
+                success, msg = engine.generate_otp(num, config, expected_fg=expected_fg)
+            except TypeError:
+                success, msg = engine.generate_otp(num, config)
+
+            if success:
+                completed_ids.append(num)
                 try:
-                    success, msg = engine.generate_otp(num, config, expected_fg=expected_fg)
-                except TypeError:
-                    success, msg = engine.generate_otp(num, config)
+                    state_manager.mark_otp_generated(
+                        config, num, source="MANUAL", source_file="MANUAL_PASTE"
+                    )
+                except Exception as db_err:
+                    logger.warning(f"  [!] Warning: Failed to record OTP history for #{num}: {db_err}")
+                logger.info(f"[+] Success: {msg}")
+                if idx < len(complaint_list) and between_sec > 0.0:
+                    if engine.sleep_interruptible(between_sec):
+                        logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
+                        halted_reason = "OTP generation aborted by user (Esc pressed)."
+                        remaining_ids = complaint_list[idx:]
+                        break
+            else:
+                _play_otp_alert_chime()
+                logger.warning(f"[!] Halted on Complaint #{num}: {msg}")
+                halted_reason = msg
+                remaining_ids = complaint_list[idx - 1 :]
+                break
 
-                if success:
-                    completed_ids.append(num)
-                    logger.info(f"[+] Success: {msg}")
-                    if idx < len(complaint_list) and between_sec > 0.0:
-                        if engine.sleep_interruptible(between_sec):
-                            logger.warning("\n[!] OTP Generation stopped by user (Esc pressed).")
-                            halted_reason = "OTP generation aborted by user (Esc pressed)."
-                            remaining_ids = complaint_list[idx:]
-                            break
-                else:
-                    _play_otp_alert_chime()
-                    logger.warning(f"[!] Halted on Complaint #{num}: {msg}")
-                    halted_reason = msg
-                    remaining_ids = complaint_list[idx - 1 :]
-                    break
+        status_label = "HALTED" if halted_reason else "COMPLETED"
+        _print_otp_batch_summary(
+            status_label=status_label,
+            total_queued=len(complaint_list),
+            completed_count=len(completed_ids),
+            remaining_ids=remaining_ids,
+            halted_reason=halted_reason,
+        )
 
-            status_label = "HALTED" if halted_reason else "COMPLETED"
+
+def _run_otp_reset_history(config):
+    """Safely backs up complaints_state.db and clears only the isolated otp_history table."""
+    counts = state_manager.get_otp_status_counts(config)
+    print("\n" + "-" * 55)
+    print("             RESET OTP HISTORY (SAFE BACKUP)")
+    print("-" * 55)
+    print(f"  Tracked OTPs Total   : {counts['TOTAL']}")
+    print(f"    - GENERATED        : {counts['GENERATED']}")
+    print(f"    - SKIPPED/HANDLED  : {counts['SKIPPED']}")
+    print("-" * 55)
+
+    if counts["TOTAL"] == 0:
+        logger.info("  [i] OTP history is already empty. Nothing to reset.")
+        return
+
+    confirm = input(
+        "  Archive database backup and clear OTP history? (PDF download/print state is preserved) [y/N]: "
+    ).strip().lower()
+    if confirm not in ["y", "yes"]:
+        logger.info("  [i] OTP history reset cancelled.")
+        return
+
+    try:
+        backup_path, cleared = state_manager.reset_otp_history_safe(config)
+        print(f"  [✓] Cleared {cleared} OTP history record(s).")
+        if backup_path:
+            print(f"  [✓] Database backup saved: {os.path.basename(backup_path)}")
+    except Exception as e:
+        logger.error(f"  [!] Failed to reset OTP history: {e}", exc_info=True)
+
+
+def run_otp_mode(config):
+    """
+    Option [4] Interactive OTP Generation Hub:
+      [1] Auto from Pending File (newest Complaint_pending*.csv / .xlsx, COMPLETED status)
+      [2] Manual Paste Mode (ad-hoc / force-regenerate)
+      [3] Reset OTP History (creates .db.bak and clears otp_history only)
+      [Q] Return to Main Menu
+    """
+    engine.reset_abort()
+    try:
+        while True:
+            counts = state_manager.get_otp_status_counts(config)
             print("\n" + "=" * 55)
-            print(f"        OTP BATCH EXECUTION SUMMARY ({status_label})")
+            print("         INTERACTIVE OTP GENERATION MODE [4]")
             print("=" * 55)
-            print(f" Total Queued      : {len(complaint_list)}")
-            print(f" Completed         : {len(completed_ids)}")
-            print(f" Remaining         : {len(remaining_ids)}")
-            if halted_reason:
-                print(f" Halt Reason       : {halted_reason}")
-            if remaining_ids:
-                print(" Remaining IDs (copy & re-paste after fixing ERP):")
-                print(f"   {' '.join(remaining_ids)}")
+            print(f"  OTP History: {counts['GENERATED']} Generated | {counts['SKIPPED']} Marked Handled")
+            print("-" * 55)
+            print("  [1] Auto from Pending File (Complaint_pending*.csv / .xlsx)")
+            print("  [2] Manual Paste Mode (Ad-hoc / Force Regenerate)")
+            print("  [3] Reset OTP History (Safe DB Backup)")
+            print("  [Q] Return to Main Menu")
             print("=" * 55)
+
+            sub_choice = input("Select OTP mode [1/2/3/Q]: ").strip().lower()
+            if sub_choice in ["", "q", "quit", "exit"]:
+                print("Returning to main menu...")
+                break
+            elif sub_choice == "1":
+                _run_otp_auto_mode(config)
+            elif sub_choice == "2":
+                _run_otp_manual_mode(config)
+            elif sub_choice == "3":
+                _run_otp_reset_history(config)
+            else:
+                logger.warning("  [!] Invalid choice. Please enter 1, 2, 3, or Q.")
     except KeyboardInterrupt:
         logger.warning("\n[!] OTP mode interrupted by user (Ctrl+C). Returning to main menu...")
 
@@ -1496,7 +2058,7 @@ def main():
         print("  [1] Bulk Mode (Process complaints.xlsx)")
         print("  [2] Manual Mode (Process single/batch complaint #s)")
         print("  [3] Recalibrate Coordinates (Setup Wizard)")
-        print("  [4] Generate OTP (Interactive Mode)")
+        print("  [4] Generate OTP (Auto Pending File / Manual Paste)")
         print("  [5] Batch Print Offline PDFs (Today_Complaints / Stamped)")
         print("  [6] Select / Change Target Printer")
         print("  [7] Stamp Technician Remarks onto PDFs")
