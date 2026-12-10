@@ -1,7 +1,7 @@
 # Product Requirements Document (PRD)
-## Project: Oracle ERP Bulk PDF Printer & Sorter (v6.3.1: Hardened OTP Generation, Direct Browser Print, Batch Remarks PDF Stamping & Self-Updater)
-**Document Version:** 2.2.1  
-**Status:** Completed (v6.3.1 — Phase 6–10: SQLite WAL State, In-App Self-Updater, Batch Remarks PDF Stamping, Direct Browser Print & Hardened OTP Generation)  
+## Project: Oracle ERP Bulk PDF Printer & Sorter (v6.4.0: Auto Pending File OTP Mode, SQLite OTP History, Direct Browser Print, Batch Remarks PDF Stamping & Self-Updater)
+**Document Version:** 2.3.0  
+**Status:** Completed (v6.4.0 — Phase 6–11: SQLite WAL State, In-App Self-Updater, Batch Remarks PDF Stamping, Direct Browser Print, Hardened OTP Generation & Auto Pending File OTP Mode)  
 **Author:** Pair Programming Session (Antigravity & Lead Engineer)
 
 ---

@@ -2,7 +2,7 @@
 
 All notable changes to **ERP_Automation_Suite** are documented in this file.
 
-## [Unreleased]
+## [6.4.0] - 2026-12-10
 ### Added
 - **Option `[4]` Auto Pending File Ingestion & Sub-Menu (`main.py`, `config_manager.py`, `config.json`)**:
   - Added sub-menu in `run_otp_mode`: `[1] Auto from Pending File`, `[2] Manual Paste Mode`, and `[3] Reset OTP History (Safe DB Backup)`.
@@ -15,7 +15,7 @@ All notable changes to **ERP_Automation_Suite** are documented in this file.
 - **Runtime Protection (`updater.py`, `build.py`)**:
   - Protected `complaint_pending.xlsx`, `complaint_pending.csv`, and timestamped `Complaint_pending*.csv`/`.xlsx` files in `PROTECTED_RUNTIME_ITEMS` / `locate_staged_suite_root` (`updater.py`) and `RUNTIME_PRESERVE_ITEMS` / `_backup_runtime_data` (`build.py`).
 - **Tests (`test/test_otp_mode.py`)**:
-  - Updated existing `run_otp_mode` tests for the new sub-menu and added tests covering `otp_batch` config, `otp_history` isolation & safe reset, newest-file discovery, CSV/XLSX pre-flight validation, Auto Mode skip/resume & `[R]`/`[S]`/`[M]`/`[Q]` recovery, Manual Mode force-regeneration, and `updater.py`/`build.py` protection.
+  - Updated existing `run_otp_mode` tests for the new sub-menu and added 9 unit tests covering `otp_batch` config, `otp_history` isolation & safe reset, newest-file discovery, CSV/XLSX pre-flight validation, Auto Mode skip/resume & `[R]`/`[S]`/`[M]`/`[Q]` recovery, Manual Mode force-regeneration, and `updater.py`/`build.py` protection (47 total tests passing).
 
 ## [6.3.1] - 2026-11-26
 ### Fixed
