@@ -101,6 +101,16 @@ DEFAULT_CONFIG = {
         "min_fontsize": 6.0,
         "fontsize_step": 0.5,
         "lineheight": 1.2
+    },
+    "otp_batch": {
+        "input_path": "",
+        "file_patterns": [
+            "complaint_pending*.csv",
+            "complaint_pending*.xlsx"
+        ],
+        "complaint_column": "Complaint No",
+        "status_column": "Comp Working Status",
+        "target_status": "COMPLETED"
     }
 }
 
@@ -606,6 +616,50 @@ def get_remarks_stamping_settings(config=None):
     merged["lineheight"] = max(0.8, lh)
 
     return merged
+
+
+def get_otp_batch_settings(config=None):
+    """
+    Returns the otp_batch configuration dictionary with default fallbacks and type safety.
+    """
+    if config is None:
+        config = load_config() or DEFAULT_CONFIG
+
+    otp_cfg = config.get("otp_batch", {}) if isinstance(config, dict) else {}
+    if not isinstance(otp_cfg, dict):
+        otp_cfg = {}
+    default_otp = DEFAULT_CONFIG["otp_batch"]
+
+    raw_in = otp_cfg.get("input_path", default_otp["input_path"])
+    if isinstance(raw_in, str):
+        input_path = raw_in.strip()
+    else:
+        input_path = ""
+
+    raw_pats = otp_cfg.get("file_patterns", default_otp["file_patterns"])
+    patterns = []
+    if isinstance(raw_pats, (list, tuple)):
+        for p in raw_pats:
+            if p is not None and not isinstance(p, (bool, dict, list)):
+                s = str(p).strip()
+                if s:
+                    patterns.append(s)
+    if not patterns:
+        patterns = list(default_otp["file_patterns"])
+
+    return {
+        "input_path": input_path,
+        "file_patterns": patterns,
+        "complaint_column": _parse_nonempty_str(
+            otp_cfg.get("complaint_column"), default_otp["complaint_column"]
+        ),
+        "status_column": _parse_nonempty_str(
+            otp_cfg.get("status_column"), default_otp["status_column"]
+        ),
+        "target_status": _parse_nonempty_str(
+            otp_cfg.get("target_status"), default_otp["target_status"]
+        ),
+    }
 
 def get_configured_printer(config=None):
     """

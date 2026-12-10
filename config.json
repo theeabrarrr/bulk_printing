@@ -1,18 +1,48 @@
 {
   "screen_metadata": {
-    "calibrated_resolution": [1366, 768],
-    "calibration_timestamp": "2026-11-08 18:30:00"
+    "calibrated_resolution": [
+      1366,
+      768
+    ],
+    "calibration_timestamp": "2026-11-26 16:07:36"
   },
   "coordinates": {
-    "complaint_input": {"x": 118, "y": 160},
-    "main_print_btn": {"x": 1196, "y": 363},
-    "ha_field_checkbox": {"x": 764, "y": 419},
-    "popup_print_btn": {"x": 671, "y": 493},
-    "popup_exit_btn": {"x": 749, "y": 493},
-    "otp_add_btn": {"x": 200, "y": 200},
-    "otp_complaint_search_btn": {"x": 350, "y": 250},
-    "otp_search_input": {"x": 500, "y": 300},
-    "otp_reason_search_btn": {"x": 350, "y": 350}
+    "complaint_input": {
+      "x": 118,
+      "y": 160
+    },
+    "main_print_btn": {
+      "x": 1196,
+      "y": 363
+    },
+    "ha_field_checkbox": {
+      "x": 764,
+      "y": 419
+    },
+    "popup_print_btn": {
+      "x": 671,
+      "y": 493
+    },
+    "popup_exit_btn": {
+      "x": 749,
+      "y": 493
+    },
+    "otp_add_btn": {
+      "x": 268,
+      "y": 597
+    },
+    "otp_complaint_search_btn": {
+      "x": 694,
+      "y": 372
+    },
+    "otp_search_input": {
+      "x": 596,
+      "y": 438
+    },
+    "otp_reason_search_btn": {
+      "x": 970,
+      "y": 434
+    }
   },
   "timings": {
     "focus_delay": 0.5,
@@ -80,7 +110,7 @@
     "output_dir": "Stamped_Complaints",
     "rect": {
       "x0": 360.48,
-      "y0": 516.70,
+      "y0": 516.7,
       "x1": 603.15,
       "y1": 645.76
     },
@@ -93,5 +123,15 @@
     "min_fontsize": 6.0,
     "fontsize_step": 0.5,
     "lineheight": 1.2
+  },
+  "otp_batch": {
+    "input_path": "",
+    "file_patterns": [
+      "complaint_pending*.csv",
+      "complaint_pending*.xlsx"
+    ],
+    "complaint_column": "Complaint No",
+    "status_column": "Comp Working Status",
+    "target_status": "COMPLETED"
   }
 }
