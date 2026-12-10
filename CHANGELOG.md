@@ -2,6 +2,21 @@
 
 All notable changes to **ERP_Automation_Suite** are documented in this file.
 
+## [Unreleased]
+### Added
+- **Option `[4]` Auto Pending File Ingestion & Sub-Menu (`main.py`, `config_manager.py`, `config.json`)**:
+  - Added sub-menu in `run_otp_mode`: `[1] Auto from Pending File`, `[2] Manual Paste Mode`, and `[3] Reset OTP History (Safe DB Backup)`.
+  - Added `otp_batch` configuration section and `get_otp_batch_settings()` validator in `config_manager.py` / `config.json`.
+  - Added `discover_otp_pending_file()`, `validate_otp_pending_dataframe()`, and `load_and_validate_otp_pending_file()` to auto-detect the newest `Complaint_pending*.csv` (UTF-8 BOM with fallback encodings) or `complaint_pending.xlsx` (ignoring `~$` lock files), strip `.0` suffixes, reject invalid/non-numeric IDs, filter rows where `Comp Working Status == COMPLETED` (trimmed, case-insensitive), and display a Pre-Flight Validation Summary.
+  - Added inline halt recovery in Auto Mode (`[R]` Retry current ID, `[S]` Skip once for this run, `[M]` Mark handled permanently in DB, `[Q]` Stop & print copy-pasteable `Remaining IDs`).
+- **Isolated SQLite `otp_history` State Management (`state_manager.py`)**:
+  - Added `otp_history` table (`GENERATED` / `SKIPPED`, `source`, `source_file`, timestamps) and helpers `get_otp_processed_complaints`, `get_otp_status_counts`, `mark_otp_generated`, `mark_otp_skipped`, and `reset_otp_history_safe` (creates `.db.bak` snapshot and clears `otp_history` only without affecting `complaints` download/print state).
+  - Auto Mode skips IDs already recorded in `otp_history`; Manual Paste Mode never auto-skips pasted IDs and records successful OTPs with `source='MANUAL'`.
+- **Runtime Protection (`updater.py`, `build.py`)**:
+  - Protected `complaint_pending.xlsx`, `complaint_pending.csv`, and timestamped `Complaint_pending*.csv`/`.xlsx` files in `PROTECTED_RUNTIME_ITEMS` / `locate_staged_suite_root` (`updater.py`) and `RUNTIME_PRESERVE_ITEMS` / `_backup_runtime_data` (`build.py`).
+- **Tests (`test/test_otp_mode.py`)**:
+  - Updated existing `run_otp_mode` tests for the new sub-menu and added tests covering `otp_batch` config, `otp_history` isolation & safe reset, newest-file discovery, CSV/XLSX pre-flight validation, Auto Mode skip/resume & `[R]`/`[S]`/`[M]`/`[Q]` recovery, Manual Mode force-regeneration, and `updater.py`/`build.py` protection.
+
 ## [6.3.1] - 2026-11-26
 ### Fixed
 - **Hardened Interactive OTP Generation Mode (`[4]`, `engine.py`, `main.py`, `config_manager.py`, `config.json`)**:

@@ -100,12 +100,13 @@ flowchart TD
   - Manages `complaints_state.db` in SQLite WAL mode with `busy_timeout=15000`.
   - Auto-migrates legacy `completed_complaints.txt` and `printed_complaints.txt` into SQLite and renames them to `.migrated.bak`.
   - Provides transactional state mutations (`mark_complaint_downloaded`, `mark_complaint_spooled`, `mark_complaint_printed`, `mark_complaint_print_failed`, `reset_printed_tracker_safe` which deletes direct-print rows with empty `file_path` and downgrades saved-PDF rows back to `DOWNLOADED`) and queries (`get_completed_complaints`, `load_printed_complaints`).
+  - Manages the isolated `otp_history` table (`GENERATED`, `SKIPPED`, `source`, `source_file`) via `get_otp_processed_complaints`, `get_otp_status_counts`, `mark_otp_generated`, `mark_otp_skipped`, and `reset_otp_history_safe` (creates `.db.bak` and clears `otp_history` only without touching `complaints`).
 - **`logger_manager.py`** *(NEW - COMPLETED)*:
   - Configures centralized `erp_automation` logger hierarchy with `RotatingFileHandler` (`logs/app.log`, 5 MB, 5 backups, UTF-8, `DEBUG`+) and console `StreamHandler` (`INFO`+), plus `sys.excepthook`.
 - **`printer_manager.py`** *(UPDATED - COMPLETED)*:
   - Headless GDI PDF rendering via `pypdfium2` + `win32ui`, `temporary_default_printer` OS default printer switching with guaranteed `try/finally` restoration, `wait_for_direct_print_spool` verification, spooler queue monitoring, sliding-window reconciliation, and SQLite state persistence via `state_manager`.
 - **`config_manager.py`** *(UPDATED - COMPLETED)*:
-  - Path anchoring (`sys.executable` when frozen), Per-Monitor DPI awareness, and schema defaults/validation for `coordinates`, `timings` (including `direct_print_spool_seconds`), `settings` (`database_file`), `printing`, `logging`, `updater`, and `remarks_stamping`.
+  - Path anchoring (`sys.executable` when frozen), Per-Monitor DPI awareness, and schema defaults/validation for `coordinates`, `timings` (including `direct_print_spool_seconds`), `settings` (`database_file`), `printing`, `logging`, `updater`, `remarks_stamping`, and `otp_batch` (`get_otp_batch_settings`).
 - **`calibration_wizard.py`** *(UPDATED - COMPLETED)*:
   - Coordinate calibration for Print (5), OTP (4), or All (9) targets, and physical printer configuration with structured logging.
 - **`engine.py`** *(UPDATED - COMPLETED)*:
@@ -113,11 +114,11 @@ flowchart TD
 - **`pdf_remarks.py`** *(NEW - COMPLETED)*:
   - Batch Technician Remarks PDF stamping engine via PyMuPDF: validates `complaint_remarks.xlsx` (keep-last duplicate handling, blank-remark skip), recursively matches PDFs, anchors vertically to the Technician Remarks table border, overlays wrapped/auto-scaled Regular Helvetica (`9.5`–`6.0 pt`, `...` truncation fallback), saves atomically into mirrored `Stamped_Complaints/` folders, and exports `logs/remarks_report_*.csv` on missing/truncated/error rows.
 - **`main.py`** *(UPDATED - COMPLETED)*:
-  - Primary menu (`[1]`–`[8]`, `[U]`), print workflow mode selector (`_prompt_print_workflow_mode` for Save PDF vs Direct Browser Print in `[1]` Bulk and `[2]` Manual modes), strict Excel validation & Pre-Flight Validation Summary (`validate_excel_dataframe`, `validate_and_load_excel_records`), Batch Remarks Stamping (`[7]`), and SQLite-backed Offline Batch Print (`[5]`) with `Today_Complaints` / `Stamped_Complaints` source switching (`[S]`).
+  - Primary menu (`[1]`–`[8]`, `[U]`), print workflow mode selector (`_prompt_print_workflow_mode` for Save PDF vs Direct Browser Print in `[1]` Bulk and `[2]` Manual modes), strict Excel validation & Pre-Flight Validation Summary (`validate_excel_dataframe`, `validate_and_load_excel_records`), Option `[4]` OTP hub (`[1]` Auto from newest `Complaint_pending*.csv`/`.xlsx` filtering `Comp Working Status == COMPLETED` with isolated `otp_history` resume and `[R]`/`[S]`/`[M]`/`[Q]` halt recovery, `[2]` Manual Paste Mode, `[3]` Safe OTP History Reset), Batch Remarks Stamping (`[7]`), and SQLite-backed Offline Batch Print (`[5]`) with `Today_Complaints` / `Stamped_Complaints` source switching (`[S]`).
 - **`updater.py`** *(UPDATED - COMPLETED)*:
-  - GitHub Releases API polling, SHA-256 verification, staging, and detached `.bat` swap while protecting runtime data including `Stamped_Complaints/` and `complaint_remarks.xlsx`.
+  - GitHub Releases API polling, SHA-256 verification, staging, and detached `.bat` swap while protecting runtime data including `Stamped_Complaints/`, `complaint_remarks.xlsx`, and `complaint_pending*.csv`/`.xlsx`.
 - **`build.py`** *(UPDATED - COMPLETED)*:
-  - Compiles `--onedir` distribution `dist/ERP_Automation_Suite/` (collecting `pypdfium2` and `pymupdf`) while preserving `complaints_state.db`, `logs/`, `Today_Complaints/`, `Stamped_Complaints/`, `config.json`, `complaints.xlsx`, and `complaint_remarks.xlsx`.
+  - Compiles `--onedir` distribution `dist/ERP_Automation_Suite/` (collecting `pypdfium2` and `pymupdf`) while preserving `complaints_state.db`, `logs/`, `Today_Complaints/`, `Stamped_Complaints/`, `config.json`, `complaints.xlsx`, `complaint_remarks.xlsx`, and `complaint_pending*.csv`/`.xlsx`.
 
 ---
 
@@ -215,6 +216,16 @@ flowchart TD
     "min_fontsize": 6.0,
     "fontsize_step": 0.5,
     "lineheight": 1.2
+  },
+  "otp_batch": {
+    "input_path": "",
+    "file_patterns": [
+      "complaint_pending*.csv",
+      "complaint_pending*.xlsx"
+    ],
+    "complaint_column": "Complaint No",
+    "status_column": "Comp Working Status",
+    "target_status": "COMPLETED"
   }
 }
 ```
@@ -237,3 +248,4 @@ flowchart TD
 | **Phase 8** | **Batch Technician Remarks PDF Stamping (`pdf_remarks.py`)** | **COMPLETED** | PyMuPDF remarks stamping (`[7]`), dynamic border anchoring, font auto-scaling/truncation, mirrored `Stamped_Complaints/` output, `[5]` source switching, and CSV issue reporting. |
 | **Phase 9** | **Direct Browser Print (`engine.py`, `printer_manager.py`)** | **COMPLETED** | Workflow selector (`[1]` Save PDF vs `[2]` Direct Print) in Bulk `[1]` & Manual `[2]`, `temporary_default_printer` `try/finally` guard, sliding-window `win32print` spool verification, and direct-print reset handling. |
 | **Phase 10** | **Hardened OTP Generation (`engine.py`, `main.py`, `config_manager.py`)** | **COMPLETED** | 6-stage visual modal transition state machine, tunable `otp_query_wait_seconds` (`2.5s`) & modal timeouts (`get_timings_settings`), Edge IE/Java foreground PID guard, `[ESC]`-chunked sleeps, input sanitization, and copy-pasteable remainder halt summary. |
+| **Phase 11** | **Option [4] Auto Pending File & OTP History (`main.py`, `state_manager.py`, `config_manager.py`)** | **COMPLETED** | Sub-menu `[1]` Auto from newest `Complaint_pending*.csv`/`.xlsx` (`Comp Working Status == COMPLETED`), `[2]` Manual Paste Mode, `[3]` Safe OTP History Reset; isolated SQLite `otp_history` table; `[R]`/`[S]`/`[M]`/`[Q]` halt recovery; `complaint_pending*` preservation in `updater.py` & `build.py`. |
