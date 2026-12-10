@@ -23,6 +23,8 @@ PROTECTED_RUNTIME_ITEMS = {
     "config.json",
     "complaints.xlsx",
     "complaint_remarks.xlsx",
+    "complaint_pending.xlsx",
+    "complaint_pending.csv",
     "complaints_state.db",
     "complaints_state.db-wal",
     "complaints_state.db-shm",
@@ -318,6 +320,7 @@ def locate_staged_suite_root(extracted_dir: str) -> str:
         low = entry.lower()
         if (
             low in PROTECTED_RUNTIME_ITEMS
+            or (low.startswith("complaint_pending") and low.endswith((".csv", ".xlsx")))
             or low.endswith(".bak")
             or low.endswith(".db")
             or low.endswith(".db-wal")

@@ -28,6 +28,8 @@ RUNTIME_PRESERVE_ITEMS = [
     "config.json",
     "complaints.xlsx",
     "complaint_remarks.xlsx",
+    "complaint_pending.xlsx",
+    "complaint_pending.csv",
     "complaints_state.db",
     "complaints_state.db-wal",
     "complaints_state.db-shm",
@@ -99,6 +101,7 @@ def _backup_runtime_data(suite_dir, backup_dir):
                 (entry.startswith("printed_complaints_") and entry.endswith(".bak"))
                 or (entry.startswith("complaints_state_") and entry.endswith(".db.bak"))
                 or entry.endswith(".migrated.bak")
+                or (entry.lower().startswith("complaint_pending") and entry.lower().endswith((".csv", ".xlsx")))
             ):
                 if entry not in items_to_check:
                     items_to_check.append(entry)
