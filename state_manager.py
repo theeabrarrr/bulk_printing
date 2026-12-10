@@ -17,6 +17,7 @@ import config_manager
 import logger_manager
 
 VALID_STATUSES = ("DOWNLOADED", "SPOOLED", "PRINTED", "PRINT_FAILED")
+VALID_OTP_STATUSES = ("GENERATED", "SKIPPED")
 _MIGRATED_TXT_TO_DB: Dict[str, str] = {}
 
 _SCHEMA_SQL = """
@@ -33,6 +34,17 @@ CREATE TABLE IF NOT EXISTS complaints (
 
 CREATE INDEX IF NOT EXISTS idx_complaints_status ON complaints(status);
 CREATE INDEX IF NOT EXISTS idx_complaints_technician ON complaints(technician);
+
+CREATE TABLE IF NOT EXISTS otp_history (
+    complaint_id TEXT PRIMARY KEY,
+    status       TEXT NOT NULL CHECK(status IN ('GENERATED', 'SKIPPED')),
+    source       TEXT NOT NULL DEFAULT 'AUTO',
+    source_file  TEXT DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_otp_history_status ON otp_history(status);
 """
 
 
@@ -995,3 +1007,178 @@ def get_status_counts(target: Optional[Union[str, Dict]] = None) -> Dict[str, in
                 counts[st] = cnt
             counts["TOTAL"] += cnt
     return counts
+
+
+def get_otp_processed_complaints(target: Optional[Union[str, Dict]] = None) -> Set[str]:
+    """
+    Returns the set of complaint IDs already tracked in the isolated otp_history table
+    (status in 'GENERATED', 'SKIPPED').
+    """
+    db_path = ensure_tracker_db_ready(target)
+    if not os.path.exists(db_path):
+        return set()
+    try:
+        with _connect_db(db_path) as conn:
+            cursor = conn.execute(
+                "SELECT complaint_id FROM otp_history WHERE status IN ('GENERATED', 'SKIPPED')"
+            )
+            return {str(row["complaint_id"]).strip() for row in cursor.fetchall() if row["complaint_id"]}
+    except Exception as e:
+        _logger().error("[!] Failed reading OTP history from '%s': %s", db_path, e, exc_info=True)
+        return set()
+
+
+def get_otp_status_counts(target: Optional[Union[str, Dict]] = None) -> Dict[str, int]:
+    """Returns counts of OTP history records grouped by status, plus TOTAL."""
+    counts = {"TOTAL": 0, "GENERATED": 0, "SKIPPED": 0}
+    db_path = ensure_tracker_db_ready(target)
+    if not os.path.exists(db_path):
+        return counts
+    try:
+        with _connect_db(db_path) as conn:
+            for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM otp_history GROUP BY status"):
+                st = row["status"]
+                cnt = int(row["cnt"])
+                if st in counts:
+                    counts[st] = cnt
+                counts["TOTAL"] += cnt
+    except Exception as e:
+        _logger().error("[!] Failed reading OTP status counts from '%s': %s", db_path, e, exc_info=True)
+    return counts
+
+
+def _upsert_otp_state(
+    target: Optional[Union[str, Dict]],
+    complaint_no: str,
+    status: str,
+    source: str = "AUTO",
+    source_file: str = "",
+) -> bool:
+    """Internal helper to atomically upsert GENERATED or SKIPPED state in otp_history."""
+    cid = str(complaint_no).strip()
+    if not cid:
+        raise ValueError("complaint_no cannot be empty.")
+
+    norm_status = str(status or "GENERATED").strip().upper()
+    if norm_status not in VALID_OTP_STATUSES:
+        norm_status = "GENERATED"
+
+    norm_source = "MANUAL" if str(source or "").strip().lower() == "manual" else "AUTO"
+    src_file = str(source_file or "").strip()
+    db_path = ensure_tracker_db_ready(target)
+    now = _now_str()
+
+    try:
+        with _connect_db(db_path) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO otp_history (complaint_id, status, source, source_file, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(complaint_id) DO UPDATE SET
+                        status = excluded.status,
+                        source = excluded.source,
+                        source_file = CASE
+                            WHEN excluded.source_file != '' THEN excluded.source_file
+                            ELSE otp_history.source_file
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (cid, norm_status, norm_source, src_file, now, now),
+                )
+        _logger().debug(
+            "Recorded OTP history for #%s -> %s (source='%s', file='%s').",
+            cid,
+            norm_status,
+            norm_source,
+            src_file,
+        )
+        return True
+    except Exception as e:
+        _logger().error(
+            "[!] Error updating OTP history for #%s to %s in '%s': %s",
+            cid,
+            norm_status,
+            db_path,
+            e,
+            exc_info=True,
+        )
+        raise
+
+
+def mark_otp_generated(
+    target: Optional[Union[str, Dict]],
+    complaint_no: str,
+    source: str = "AUTO",
+    source_file: str = "",
+) -> bool:
+    """Records a complaint as OTP GENERATED in the isolated otp_history table."""
+    return _upsert_otp_state(
+        target,
+        complaint_no,
+        status="GENERATED",
+        source=source,
+        source_file=source_file,
+    )
+
+
+def mark_otp_skipped(
+    target: Optional[Union[str, Dict]],
+    complaint_no: str,
+    source: str = "AUTO",
+    source_file: str = "",
+) -> bool:
+    """Records a complaint as permanently SKIPPED/handled in the isolated otp_history table."""
+    return _upsert_otp_state(
+        target,
+        complaint_no,
+        status="SKIPPED",
+        source=source,
+        source_file=source_file,
+    )
+
+
+def reset_otp_history_safe(target: Optional[Union[str, Dict]] = None) -> Tuple[Optional[str], int]:
+    """
+    Safely archives the SQLite database to a timestamped backup ('complaints_state_<ts>.db.bak')
+    via SQLite online backup API and clears all rows from otp_history ONLY, leaving the
+    complaints download/print tracking table completely untouched.
+    Returns (backup_path, cleared_count).
+    """
+    db_path = ensure_tracker_db_ready(target)
+    backup_path = None
+
+    with _connect_db(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM otp_history").fetchone()
+        cleared_count = int(row["cnt"]) if row else 0
+
+        if cleared_count > 0:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_dir = os.path.dirname(os.path.abspath(db_path))
+            backup_name = f"complaints_state_{ts}.db.bak"
+            backup_path = os.path.join(base_dir, backup_name)
+            try:
+                bck_conn = sqlite3.connect(backup_path)
+                try:
+                    conn.backup(bck_conn)
+                finally:
+                    bck_conn.close()
+                if not os.path.exists(backup_path) or os.path.getsize(backup_path) == 0:
+                    raise OSError(f"Backup file '{backup_path}' was not created or is empty.")
+                _logger().info(" [✓] Previous OTP tracker database archived to: %s", backup_name)
+            except Exception as e:
+                _logger().error(
+                    " [!] Error: Failed to create archive backup '%s': %s", backup_path, e, exc_info=True
+                )
+                _logger().error(" [!] Aborting OTP history reset to preserve existing database.")
+                raise
+
+        with conn:
+            conn.execute("DELETE FROM otp_history")
+
+    _logger().info(
+        " [✓] OTP history cleared in '%s' (%d record(s) removed; download/print history preserved).",
+        os.path.basename(db_path),
+        cleared_count,
+    )
+    return backup_path, cleared_count
